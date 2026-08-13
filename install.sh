@@ -118,6 +118,7 @@ UseDNS no
 PasswordAuthentication yes
 EOF
 
+install -d -m 0755 /run/sshd
 if ! sshd -t; then
   cp -a "$backup_dir/pam-sshd" /etc/pam.d/sshd
   cp -a "$backup_dir/sshd_config" /etc/ssh/sshd_config
