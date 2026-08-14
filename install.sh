@@ -59,7 +59,13 @@ if ! dpkg-query -W -f='${Status}' sentinelagent 2>/dev/null | grep -q 'install o
 fi
 sentinelctl="/opt/sentinelone/bin/sentinelctl"
 [[ -x "$sentinelctl" ]] || die "SentinelOne installed but sentinelctl was not found."
-"$sentinelctl" management token set "$sentinel_token"
+sentinel_management_status="$("$sentinelctl" management status 2>/dev/null || true)"
+if grep -Eq '^Site-Key[[:space:]]+[^[:space:]]+' <<<"$sentinel_management_status" \
+  && ! grep -Eq '^Site-Key[[:space:]]+undefined[[:space:]]*$' <<<"$sentinel_management_status"; then
+  log "SentinelOne is already registered; preserving its management configuration"
+else
+  "$sentinelctl" management token set "$sentinel_token"
+fi
 unset sentinel_token
 "$sentinelctl" control start || systemctl restart sentinelone 2>/dev/null || true
 
