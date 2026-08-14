@@ -85,6 +85,8 @@ printf '%s\n' 'deb [arch=amd64] https://pkg.duosecurity.com/Ubuntu noble main' \
   > /etc/apt/sources.list.d/duosecurity.list
 apt-get update
 apt-get install -y duo-unix
+PAM_DUO_MODULE="$(dpkg -L duo-unix | awk '/\/pam_duo[.]so$/ { print; exit }')"
+[[ -f "$PAM_DUO_MODULE" ]] || die "duo-unix installed but pam_duo.so was not found. SSH was not changed."
 
 install -d -m 0700 /etc/duo
 write_duo_config() {
@@ -106,8 +108,8 @@ EOF
 # application must contain an enrolled user matching the Linux login name.
 readonly DUO_SSH_USER="${DUO_SSH_USER:-root}"
 write_duo_config secure
-cat > /etc/pam.d/server-bootstrap-duo-test <<'EOF'
-auth required pam_duo.so
+cat > /etc/pam.d/server-bootstrap-duo-test <<EOF
+auth required $PAM_DUO_MODULE
 account required pam_permit.so
 EOF
 log "Duo preflight for '$DUO_SSH_USER': approve the Push notification to continue"
@@ -126,7 +128,7 @@ cp -a /etc/ssh/sshd_config "$backup_dir/sshd_config"
 [[ ! -d /etc/ssh/sshd_config.d ]] || cp -a /etc/ssh/sshd_config.d "$backup_dir/sshd_config.d"
 
 if ! grep -q 'server-bootstrap Duo' /etc/pam.d/sshd; then
-  sed -i '/^[[:space:]]*@include[[:space:]]\+common-auth[[:space:]]*$/a\# server-bootstrap Duo: password succeeds first, then Duo Push\nauth required pam_duo.so' /etc/pam.d/sshd
+  sed -i "/^[[:space:]]*@include[[:space:]]\\+common-auth[[:space:]]*$/a\\# server-bootstrap Duo: password succeeds first, then Duo Push\\nauth required $PAM_DUO_MODULE" /etc/pam.d/sshd
 fi
 
 install -d -m 0755 /etc/ssh/sshd_config.d
