@@ -24,7 +24,7 @@ echo "$UEMS_SHA256  $UEMS_PACKAGE" | sha256sum --check --status || die "ManageEn
 export DEBIAN_FRONTEND=noninteractive
 log "Installing prerequisites"
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl gnupg jq unzip
+apt-get install -y --no-install-recommends ca-certificates curl gnupg jq pamtester unzip
 
 [[ -r "$AZURE_CONFIG" ]] || die "$AZURE_CONFIG is missing. This server must be provisioned once with its Azure Key Vault identity."
 AZURE_TENANT_ID="$(jq -er '.tenantId' "$AZURE_CONFIG")"
@@ -59,7 +59,13 @@ if ! dpkg-query -W -f='${Status}' sentinelagent 2>/dev/null | grep -q 'install o
 fi
 sentinelctl="/opt/sentinelone/bin/sentinelctl"
 [[ -x "$sentinelctl" ]] || die "SentinelOne installed but sentinelctl was not found."
-"$sentinelctl" management token set "$sentinel_token"
+sentinel_management_status="$("$sentinelctl" management status 2>/dev/null || true)"
+if grep -Eq '^Site-Key[[:space:]]+[^[:space:]]+' <<<"$sentinel_management_status" \
+  && ! grep -Eq '^Site-Key[[:space:]]+undefined[[:space:]]*$' <<<"$sentinel_management_status"; then
+  log "SentinelOne is already registered; preserving its management configuration"
+else
+  "$sentinelctl" management token set "$sentinel_token"
+fi
 unset sentinel_token
 "$sentinelctl" control start || systemctl restart sentinelone 2>/dev/null || true
 
@@ -85,19 +91,40 @@ printf '%s\n' 'deb [arch=amd64] https://pkg.duosecurity.com/Ubuntu noble main' \
   > /etc/apt/sources.list.d/duosecurity.list
 apt-get update
 apt-get install -y duo-unix
+PAM_DUO_MODULE="$(dpkg -L duo-unix | awk '/\/pam_duo[.]so$/ { print; exit }')"
+[[ -f "$PAM_DUO_MODULE" ]] || die "duo-unix installed but pam_duo.so was not found. SSH was not changed."
 
 install -d -m 0700 /etc/duo
-install -m 0600 /dev/null /etc/duo/pam_duo.conf
-cat > /etc/duo/pam_duo.conf <<EOF
+write_duo_config() {
+  local failmode="$1"
+  install -m 0600 /dev/null /etc/duo/pam_duo.conf
+  cat > /etc/duo/pam_duo.conf <<EOF
 [duo]
 ikey = $duo_ikey
 skey = $duo_skey
 host = $duo_host
-failmode = safe
+failmode = $failmode
 pushinfo = yes
-autopush = no
-prompts = 3
+autopush = yes
+prompts = 1
 EOF
+}
+
+# Validate the exact Duo identity before changing PAM or sshd. The UNIX
+# application must contain an enrolled user matching the Linux login name.
+readonly DUO_SSH_USER="${DUO_SSH_USER:-root}"
+write_duo_config secure
+cat > /etc/pam.d/server-bootstrap-duo-test <<EOF
+auth required $PAM_DUO_MODULE
+account required pam_permit.so
+EOF
+log "Duo preflight for '$DUO_SSH_USER': approve the Push notification to continue"
+if ! pamtester server-bootstrap-duo-test "$DUO_SSH_USER" authenticate; then
+  rm -f /etc/pam.d/server-bootstrap-duo-test
+  die "Duo preflight failed. SSH was not changed. Confirm that '$DUO_SSH_USER' exists in Duo and has an active Push device."
+fi
+rm -f /etc/pam.d/server-bootstrap-duo-test
+write_duo_config safe
 unset duo_ikey duo_skey duo_host
 
 backup_dir="/var/backups/server-bootstrap/$(date -u +%Y%m%dT%H%M%SZ)"
@@ -106,8 +133,8 @@ cp -a /etc/pam.d/sshd "$backup_dir/pam-sshd"
 cp -a /etc/ssh/sshd_config "$backup_dir/sshd_config"
 [[ ! -d /etc/ssh/sshd_config.d ]] || cp -a /etc/ssh/sshd_config.d "$backup_dir/sshd_config.d"
 
-if ! grep -q 'pam_duo.so' /etc/pam.d/sshd; then
-  sed -i '/^[[:space:]]*@include[[:space:]]\+common-auth[[:space:]]*$/c\# common-auth replaced by Duo SSH authentication\nauth requisite pam_unix.so nullok\nauth [success=1 default=ignore] pam_duo.so\nauth requisite pam_deny.so\nauth required pam_permit.so' /etc/pam.d/sshd
+if ! grep -q 'server-bootstrap Duo' /etc/pam.d/sshd; then
+  sed -i "/^[[:space:]]*@include[[:space:]]\\+common-auth[[:space:]]*$/a\\# server-bootstrap Duo: password succeeds first, then Duo Push\\nauth required $PAM_DUO_MODULE" /etc/pam.d/sshd
 fi
 
 install -d -m 0755 /etc/ssh/sshd_config.d
@@ -115,15 +142,22 @@ cat > /etc/ssh/sshd_config.d/00-duo.conf <<'EOF'
 UsePAM yes
 KbdInteractiveAuthentication yes
 UseDNS no
-PasswordAuthentication yes
+PasswordAuthentication no
+AuthenticationMethods keyboard-interactive:pam
+PermitRootLogin yes
 EOF
 
 install -d -m 0755 /run/sshd
-if ! sshd -t; then
+sshd_effective="$(sshd -T 2>/dev/null)" || sshd_effective=""
+if [[ -z "$sshd_effective" ]] \
+  || ! grep -qx 'usepam yes' <<<"$sshd_effective" \
+  || ! grep -qx 'kbdinteractiveauthentication yes' <<<"$sshd_effective" \
+  || ! grep -qx 'passwordauthentication no' <<<"$sshd_effective" \
+  || ! grep -qx 'authenticationmethods keyboard-interactive:pam' <<<"$sshd_effective"; then
   cp -a "$backup_dir/pam-sshd" /etc/pam.d/sshd
   cp -a "$backup_dir/sshd_config" /etc/ssh/sshd_config
   rm -f /etc/ssh/sshd_config.d/00-duo.conf
-  die "sshd validation failed; SSH/PAM changes were rolled back."
+  die "Effective sshd validation failed; SSH/PAM changes were rolled back."
 fi
 systemctl reload ssh.service 2>/dev/null || systemctl reload sshd.service
 
