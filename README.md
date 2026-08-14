@@ -17,10 +17,13 @@ sudo bash linux-security-bootstrap/install.sh
 
 No se requieren parámetros ni archivos adicionales. La identidad de Azure se aprovisiona previamente en los servidores autorizados como `/etc/server-bootstrap/azure.json` con permisos `0600`.
 
+Durante la primera ejecución, el usuario Linux `root` debe existir en Duo y tener un teléfono habilitado para Duo Push. Antes de modificar SSH, el instalador envía un Push real y sólo continúa si se aprueba. El flujo final de acceso es: usuario SSH, contraseña y Push automático.
+
 ## Notas de seguridad
 
 - El script exige `root`, Ubuntu y arquitectura x86_64.
 - Verifica SHA-256 de ambos instaladores antes de ejecutarlos.
 - Duo se configura sólo para SSH y conserva copias de seguridad de PAM/sshd.
+- SSH conserva `common-auth` para validar primero la contraseña y ejecuta `pam_duo` después.
 - La configuración de `sshd` se valida antes de recargar el servicio.
 - `failmode = safe` evita perder acceso si Duo no está disponible; cámbialo a `secure` si la política exige denegar acceso durante una interrupción de Duo.
